@@ -861,9 +861,13 @@ export class HostBridge {
 
   private async configuration(): Promise<AgentConfiguration> {
     try {
+      // 0.4.0 renamed session/modelCatalog → models/catalog (same payload shape);
+      // fall back to the old endpoint for older runtimes.
+      const catalogPromise = this.rpc<{ default?: unknown; groups?: unknown }>('models/catalog', {})
+        .catch(() => this.rpc<{ default?: unknown; groups?: unknown }>('session/modelCatalog', {}))
       const [activeResult, catalogResult, settingsResult] = await Promise.allSettled([
         this.rpc<unknown[]>('llm/listProviders', {}),
-        this.rpc<{ default?: unknown; groups?: unknown }>('session/modelCatalog', {}),
+        catalogPromise,
         this.settingsDescribe(),
       ])
       const activeProviders = activeResult.status === 'fulfilled' && Array.isArray(activeResult.value)
