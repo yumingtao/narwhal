@@ -15,7 +15,10 @@
 //   3. cookie-authenticated GET / → 200
 //   4. /api/* without cookie → 401
 //   5. slash RPC envelope over POST /api/session/list with named args
-//   6. /api/remote.mux upgrade requires the cookie; an opened `$events`
+//   6. configuration RPCs host-bridge reads for the pickers: model catalog
+//      (models/catalog on 0.4+, legacy session/modelCatalog) and
+//      permissionPresets/catalog (0.2+; 404 tolerated on older runtimes)
+//   7. /api/remote.mux upgrade requires the cookie; an opened `$events`
 //      stream answers a `{type:'ready'}` item frame
 //
 // It MUST be updated in lockstep with those files when Narwhal intentionally
@@ -181,6 +184,64 @@ async function expectSlashRpcEnvelope(origin, cookie) {
   }
 }
 
+// Generic slash RPC probe used by the configuration-surface checks below.
+async function rpcCall(origin, cookie, endpoint, args) {
+  const rpcId = randomUUID()
+  let response
+  try {
+    response = await fetch(`${origin}/api/${endpoint}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ type: 'client-request', rpcId, method: endpoint, payload: { args } }),
+      signal: AbortSignal.timeout(10_000),
+    })
+  } catch (error) {
+    return { ok: false, status: 0, reason: error instanceof Error ? error.message : String(error) }
+  }
+  if (!response.ok) return { ok: false, status: response.status, reason: `HTTP ${response.status}` }
+  let envelope
+  try { envelope = await response.json() } catch { return { ok: false, status: response.status, reason: 'non-JSON response' } }
+  if (envelope?.type !== 'server-response' || envelope.rpcId !== rpcId) {
+    return { ok: false, status: response.status, reason: 'envelope drift' }
+  }
+  const result = envelope.result
+  if (!result || result.ok !== true) {
+    return { ok: false, status: response.status, reason: result?.error?.message ?? 'RPC error' }
+  }
+  return { ok: true, status: response.status, value: result.value }
+}
+
+// 0.4.0 renamed session/modelCatalog → models/catalog; host-bridge tries the
+// new endpoint first and falls back to the legacy one. Either must answer
+// with a catalog carrying `groups` (the built-in providers), or the model
+// picker silently loses Narwhal's built-in models.
+async function expectModelCatalog(origin, cookie) {
+  const attempts = ['models/catalog', 'session/modelCatalog']
+  for (const endpoint of attempts) {
+    const call = await rpcCall(origin, cookie, endpoint, {})
+    if (!call.ok) continue
+    if (!call.value || !Array.isArray(call.value.groups)) {
+      fail(`${endpoint} value drift: expected {groups:[]}, got ${JSON.stringify(call.value).slice(0, 200)}`)
+    }
+    return
+  }
+  fail('model catalog RPC unavailable: neither models/catalog nor session/modelCatalog answered')
+}
+
+// 0.2.0 moved switchable permission presets into the permission-presets
+// plugin (older runtimes fall back to the settings schema, so a 404 is
+// tolerated; any other failure means the live catalog drifted).
+async function expectPermissionPresetCatalog(origin, cookie) {
+  const call = await rpcCall(origin, cookie, 'permissionPresets/catalog', {})
+  if (!call.ok) {
+    if (call.status !== 404) fail(`permissionPresets/catalog failed: ${call.reason}`)
+    return
+  }
+  if (!call.value || !Array.isArray(call.value.options) || typeof call.value.defaultPreset !== 'string') {
+    fail(`permissionPresets/catalog value drift: expected {options:[],defaultPreset}, got ${JSON.stringify(call.value).slice(0, 200)}`)
+  }
+}
+
 function openMux(wsOrigin, cookie) {
   return new WebSocket(`${wsOrigin}/api/remote.mux`, { handshakeTimeout: 5_000, headers: { Cookie: cookie } })
 }
@@ -256,6 +317,8 @@ try {
 
       await expectUnauthenticatedApiFenced(origin)
       await expectSlashRpcEnvelope(origin, cookie)
+      await expectModelCatalog(origin, cookie)
+      await expectPermissionPresetCatalog(origin, cookie)
       await expectMuxRejectsAnonymous(wsOrigin)
 
       const socket = openMux(wsOrigin, cookie)

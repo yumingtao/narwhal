@@ -153,6 +153,7 @@ jobs:
       # must NOT produce a green "verified" PR. The failed run (plus the
       # failure-heartbeat issue) is the signal that host-bridge needs migration.
       - name: Create Pull Request
+        id: pr
         if: steps.compare.outputs.status == 'outdated' && success()
         uses: peter-evans/create-pull-request@v7
         with:
@@ -192,6 +193,30 @@ jobs:
             dependencies
             dsh-runtime
             ${{ steps.risk.outputs.label }}
+
+      # One bump PR at a time: every run compares against main, so older open
+      # bump PRs all branch from the same locked base and become unmergeable
+      # once a newer upstream version lands. Close the leftovers so they do
+      # not pile up.
+      - name: Close superseded bump PRs
+        if: steps.compare.outputs.status == 'outdated' && success()
+        env:
+          GH_TOKEN: ${{ secrets.DSH_TRACK_PAT }}
+          NEW_VERSION: ${{ steps.upstream.outputs.version }}
+          NEW_PR: ${{ steps.pr.outputs.pull-request-number }}
+        run: |
+          if [ -z "$NEW_PR" ]; then
+            echo "No bump PR number reported; skipping superseded-PR cleanup."
+            exit 0
+          fi
+          gh pr list --state open --limit 100 --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("chore/bump-dsh-")) | "\(.number) \(.headRefName)"' |
+          while read -r NUMBER BRANCH; do
+            [ -z "$NUMBER" ] && continue
+            [ "$NUMBER" = "$NEW_PR" ] && continue
+            echo "Closing superseded PR #$NUMBER ($BRANCH)"
+            gh pr close "$NUMBER" --comment "Superseded by #$NEW_PR (DSH runtime $NEW_VERSION)." --delete-branch || true
+          done
 
   # Scheduled workflows fail silently (GitHub only emails on the first failure
   # and repeated red runs are easy to miss). Reconcile a single tracking issue:
